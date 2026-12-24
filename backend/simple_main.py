@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import logging
 import os
 import secrets
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Annotated
@@ -10,18 +12,23 @@ from fastapi import FastAPI, Response, Request, HTTPException, Header
 from fastapi.responses import RedirectResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-import sys
-from pathlib import Path
 
-# Ensure project root is on sys.path to import ai_model.inference
-ROOT_DIR = Path(__file__).resolve().parents[1]
-if str(ROOT_DIR) not in sys.path:
-    sys.path.insert(0, str(ROOT_DIR))
+logger = logging.getLogger(__name__)
 
+# Ensure backend/ and project root are on sys.path to import ai_model.inference and sibling modules
+BACKEND_DIR = Path(__file__).resolve().parent
+ROOT_DIR = BACKEND_DIR.parent
+for _dir in (BACKEND_DIR, ROOT_DIR):
+    if str(_dir) not in sys.path:
+        sys.path.insert(0, str(_dir))
+
+_EMAIL_CLASSIFIER_IMPORT_ERROR: Optional[Exception] = None
 try:
     from ai_model.inference import EmailClassifier  # type: ignore
 except Exception as e:  # pragma: no cover - import-time guard
     EmailClassifier = None  # type: ignore
+    _EMAIL_CLASSIFIER_IMPORT_ERROR = e
+    logger.exception("Failed to import EmailClassifier from ai_model.inference: %s", e)
 
 # OAuth dependencies
 from typing import TYPE_CHECKING, Any
@@ -76,8 +83,7 @@ if SESSION_JSON_PATH:
 else:
     SESSION_JSON_PATH = Path(__file__).resolve().parent / "session_store.json"
 SESSION_STORE = SessionStore(SESSION_JSON_PATH)  # type: ignore[arg-type]
-OAUTH_STATES: Dict[str, str] = {}
-
+OAUTH_STATES: Dict[str, Dict[str, Optional[str]]] = {}
 
 def _get_env(name: str, required: bool = True) -> Optional[str]:
     val = os.getenv(name)
@@ -119,13 +125,24 @@ classifier = None
 def load_classifier():
     """Load the AI model classifier on startup."""
     global classifier
-    # Allow override via env; default to repo's ai_model/email_classification_model
-    model_dir = os.getenv("MODEL_PATH")
-    if not model_dir:
-        model_dir = str(ROOT_DIR / "ai_model" / "email_classification_model")
+    here = Path(__file__).resolve().parent
+    env_model_path = os.getenv("MODEL_PATH")
+    if env_model_path:
+        model_dir = Path(env_model_path)
+        if not model_dir.is_absolute():
+            candidate = here / model_dir
+            # Support legacy MODEL_PATH values prefixed with "backend/"
+            if not candidate.exists() and (here.parent / model_dir).exists():
+                model_dir = here.parent / model_dir
+            else:
+                model_dir = candidate
+    else:
+        model_dir = here / "ai_model" / "email_classification_model"
     if EmailClassifier is None:
-        raise RuntimeError("Failed to import EmailClassifier from ai_model.inference")
-    classifier = EmailClassifier(model_dir)
+        raise RuntimeError(
+            f"Failed to import EmailClassifier from ai_model.inference: {_EMAIL_CLASSIFIER_IMPORT_ERROR}"
+        ) from _EMAIL_CLASSIFIER_IMPORT_ERROR
+    classifier = EmailClassifier(str(model_dir))
 
 @app.on_event("startup")
 async def startup() -> None:
@@ -216,7 +233,10 @@ async def auth_login() -> Response:
         )
         # Create a new session id and bind to state for CSRF protection
         session_id = secrets.token_urlsafe(32)
-        OAUTH_STATES[state] = session_id
+        OAUTH_STATES[state] = {
+            "session_id": session_id,
+            "code_verifier": getattr(flow, "code_verifier", None),
+        }
         # Redirect user to Google's consent page
         return RedirectResponse(url=auth_url, status_code=302)
     except Exception as e:
@@ -230,12 +250,13 @@ async def auth_callback(request: Request) -> Response:
         state = request.query_params.get("state")
         if not code or not state:
             raise HTTPException(status_code=400, detail="Missing code/state")
-        session_id = OAUTH_STATES.get(state)
-        if not session_id:
+        saved = OAUTH_STATES.get(state)
+        if not saved:
             raise HTTPException(status_code=400, detail="Invalid state")
-
+        session_id = saved["session_id"]
         flow = _build_google_flow()
-        # Complete the OAuth flow: exchange code for tokens
+        if saved.get("code_verifier"):
+            flow.code_verifier = saved["code_verifier"]
         flow.fetch_token(code=code)
         creds = flow.credentials
 

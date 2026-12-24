@@ -7,7 +7,6 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
-package-lock.json
 # If you prefer to commit the lockfile, remove the line above.
 
 # CRA build output
@@ -66,18 +65,17 @@ dist/
 backend/venv/
 backend/__pycache__/
 
-# Model artifacts (do not commit large weights or checkpoints)
-# But ALLOW the production model via Git LFS (see .gitattributes)
+# Model artifacts (do not commit large weights or checkpoints; fetched from Hugging Face at build time)
 *.pt
 *.pth
 *.bin
 *.onnx
 *.ckpt
 
-# ai_model training outputs and checkpoints (block everything except production model)
+# ai_model training outputs and checkpoints
 ai_model/training_output/
 backend/ai_model/training_output/
-# Block training checkpoints but allow production model
+# Block training checkpoints
 ai_model/**/optimizer.pt
 ai_model/**/scheduler.pt
 ai_model/**/rng_state.pth
@@ -88,14 +86,14 @@ backend/ai_model/**/scheduler.pt
 backend/ai_model/**/rng_state.pth
 backend/ai_model/**/scaler.pt
 backend/ai_model/**/pytorch_model*.bin
-# Block other model dirs but allow our production one
+# Ignore model weights (fetched from Hugging Face via backend/fetch_model.py)
 backend/ai_model/*/model.safetensors
-!backend/ai_model/email_classification_model/model.safetensors
 
 # HuggingFace / Transformers caches
 ~/.cache/
 ~/.cache/huggingface/
 .huggingface/
+backend/ai_model/email_classification_model/.cache/
 
 # Local tooling
 .vercel/

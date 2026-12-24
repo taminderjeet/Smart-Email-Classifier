@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { HiMail, HiFolder, HiUserCircle, HiViewGrid, HiChevronDown, HiX } from 'react-icons/hi';
 import EmailCard from '../components/EmailCard';
 import GoogleLoginButton from '../components/GoogleLoginButton';
-import { fetchAndClassify } from '../services/api';
+import { fetchAndClassify, API_BASE } from '../services/api';
 import classifierRunner from '../utils/classifierRunner';
 
 export default function Dashboard(){
@@ -68,7 +68,7 @@ export default function Dashboard(){
         localStorage.setItem('currentUserEmail', newEmail);
         
         // Call backend to clear server-side data
-        fetch('http://localhost:8000/clear-user-data', {
+        fetch(`${API_BASE}/clear-user-data`, {
           method: 'POST',
           headers: {
             'Authorization': `Bearer ${newToken}`,

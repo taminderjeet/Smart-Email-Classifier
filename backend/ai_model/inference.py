@@ -65,7 +65,10 @@ class EmailClassifier:
             
             # Load tokenizer and model
             self.tokenizer = AutoTokenizer.from_pretrained(self.model_path)
-            self.model = AutoModelForSequenceClassification.from_pretrained(self.model_path)
+            self.model = AutoModelForSequenceClassification.from_pretrained(
+                self.model_path,
+                low_cpu_mem_usage=True,
+            )
             self.model.to(self.device)
             self.model.eval()
             
