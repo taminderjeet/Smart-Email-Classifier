@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { HiMail, HiFolder, HiUserCircle, HiViewGrid, HiChevronDown, HiX } from 'react-icons/hi';
 import EmailCard from '../components/EmailCard';
 import GoogleLoginButton from '../components/GoogleLoginButton';
-import { fetchAndClassify, API_BASE } from '../services/api';
+import { fetchAndClassify, exchangeAuthCode, clearStoredAuth, AUTH_UPDATED_EVENT } from '../services/api';
 import classifierRunner from '../utils/classifierRunner';
 
 export default function Dashboard(){
@@ -40,90 +40,88 @@ export default function Dashboard(){
   }
 
   useEffect(() => {
-    // Capture token from URL, auto-run on login=success, and load cached emails from map
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get('token');
-    const userEmail = params.get('email');
-    const loginSuccess = params.get('login') === 'success';
-    let shouldAutoFetch = false;
-    
-    if (token) {
-      // Check if user account changed
-      const previousEmail = localStorage.getItem('currentUserEmail');
-      const isNewUser = previousEmail && previousEmail !== userEmail;
-      
-      if (isNewUser && userEmail) {
-        // New user detected - clear all data EXCEPT the new token and email
-        console.log('New user detected, clearing previous user data...');
-        
-        // Save the new credentials BEFORE clearing
-        const newToken = token;
-        const newEmail = userEmail;
-        
-        // Clear everything
-        localStorage.clear();
-        
-        // Restore the new user's credentials
-        localStorage.setItem('gmailToken', newToken);
-        localStorage.setItem('currentUserEmail', newEmail);
-        
-        // Call backend to clear server-side data
-        fetch(`${API_BASE}/clear-user-data`, {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${newToken}`,
-            'Content-Type': 'application/json',
+    const loadCachedEmails = () => {
+      try {
+        const root = readCacheRoot();
+        let list = [];
+        if (root && root.classifiedEmailsMap && typeof root.classifiedEmailsMap === 'object') {
+          list = Object.values(root.classifiedEmailsMap);
+        } else {
+          // Legacy keys migration
+          const legacyMapRaw = localStorage.getItem('classifiedEmailsMap');
+          const legacyArrRaw = localStorage.getItem('classifiedEmails');
+          if (legacyMapRaw) {
+            const mapObj = JSON.parse(legacyMapRaw) || {};
+            writeCacheRoot({ classifiedEmailsMap: mapObj });
+            list = Object.values(mapObj);
+          } else if (legacyArrRaw) {
+            const arr = JSON.parse(legacyArrRaw) || [];
+            const mapped = {};
+            (Array.isArray(arr) ? arr : []).forEach(it => { if (it && it.id) mapped[it.id] = it; });
+            writeCacheRoot({ classifiedEmailsMap: mapped });
+            list = Object.values(mapped);
           }
-        }).catch(err => console.warn('Failed to clear backend data:', err));
-      } else {
-        // Same user or first login - just save normally
-        if (userEmail) {
-          localStorage.setItem('currentUserEmail', userEmail);
         }
-        localStorage.setItem('gmailToken', token);
-      }
-      
-      setHasToken(true);
-      shouldAutoFetch = true; // Auto-fetch when token is present in URL
-      
-      // Clean URL
+        setEmails(Array.isArray(list) ? list : []);
+      } catch {}
+    };
+
+    const params = new URLSearchParams(window.location.search);
+    const authCode = params.get('auth_code');
+    const authError = params.get('auth_error');
+    const loginSuccess = params.get('login') === 'success';
+    let cancelled = false;
+
+    if (authError) {
       window.history.replaceState({}, document.title, window.location.pathname);
+      setError('Google sign-in failed or was cancelled. Please try signing in again.');
+      const stored = localStorage.getItem('gmailToken');
+      setHasToken(!!stored);
+      loadCachedEmails();
+    } else if (authCode) {
+      // Exchange one-time auth_code via deduplicated helper (safe under React 18 StrictMode)
+      exchangeAuthCode(authCode)
+        .then((session) => {
+          window.history.replaceState({}, document.title, window.location.pathname);
+          if (cancelled) return;
+          setHasToken(true);
+          setError(null);
+          if (session?.accountSwitched) {
+            setEmails([]);
+          } else {
+            loadCachedEmails();
+          }
+          setTimeout(() => classifierRunner.startIfNeeded(), 500);
+        })
+        .catch(() => {
+          window.history.replaceState({}, document.title, window.location.pathname);
+          clearStoredAuth();
+          if (cancelled) return;
+          setHasToken(false);
+          setError('Your sign-in session expired or is invalid. Please sign in with Google again.');
+        });
     } else {
       const stored = localStorage.getItem('gmailToken');
       setHasToken(!!stored);
-    }
-
-    // Load cached map or fallback array (only if not a new user)
-    try {
-      const root = readCacheRoot();
-      let list = [];
-      if (root && root.classifiedEmailsMap && typeof root.classifiedEmailsMap === 'object') {
-        list = Object.values(root.classifiedEmailsMap);
-      } else {
-        // Legacy keys migration
-        const legacyMapRaw = localStorage.getItem('classifiedEmailsMap');
-        const legacyArrRaw = localStorage.getItem('classifiedEmails');
-        if (legacyMapRaw) {
-          const mapObj = JSON.parse(legacyMapRaw) || {};
-          writeCacheRoot({ classifiedEmailsMap: mapObj });
-          list = Object.values(mapObj);
-        } else if (legacyArrRaw) {
-          const arr = JSON.parse(legacyArrRaw) || [];
-          const mapped = {};
-          (Array.isArray(arr) ? arr : []).forEach(it => { if (it && it.id) mapped[it.id] = it; });
-          writeCacheRoot({ classifiedEmailsMap: mapped });
-          list = Object.values(mapped);
-        }
+      loadCachedEmails();
+      if (loginSuccess && stored) {
+        setTimeout(() => classifierRunner.startIfNeeded(), 500);
       }
-      setEmails(Array.isArray(list) ? list : []);
-    } catch {}
-
-    // Auto-run a fetch+classify on login (when token present in URL or loginSuccess flag)
-    if (loginSuccess || shouldAutoFetch) {
-      console.log('🚀 Auto-fetching emails on login (global runner)...');
-      // Kick off global runner so it persists across routes
-      setTimeout(() => classifierRunner.startIfNeeded(), 500);
     }
+
+    const syncAuthState = () => {
+      const tokenPresent = !!localStorage.getItem('gmailToken');
+      setHasToken(tokenPresent);
+      if (!tokenPresent) {
+        setError((prev) => prev || 'Session expired. Please reconnect Gmail.');
+      }
+    };
+    window.addEventListener(AUTH_UPDATED_EVENT, syncAuthState);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener(AUTH_UPDATED_EVENT, syncAuthState);
+    };
   }, []);
 
   // Subscribe to global classifier runner to reflect progress and update emails from cache

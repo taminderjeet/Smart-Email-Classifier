@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 import secrets
 import sys
-from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Annotated
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlencode
 
-from fastapi import FastAPI, Response, Request, HTTPException, Header
-from fastapi.responses import RedirectResponse, JSONResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,6 @@ except Exception as e:  # pragma: no cover - import-time guard
     logger.exception("Failed to import EmailClassifier from ai_model.inference: %s", e)
 
 # OAuth dependencies
-from typing import TYPE_CHECKING, Any
 try:
     from google_auth_oauthlib.flow import Flow as GoogleFlow  # type: ignore
 except Exception:
@@ -39,23 +39,28 @@ except Exception:
 
 import requests  # type: ignore
 from dotenv import load_dotenv
-from session_store import SessionStore
+
+from auth_utils import (
+    AuthenticatedUser,
+    create_auth_exchange_code,
+    extract_bearer_token,
+    get_current_user,
+    invalidate_cached_token,
+    normalize_user_email,
+    redeem_auth_exchange_code,
+)
 
 load_dotenv()
 
 app = FastAPI(title="Email Classification API (Transformers)", version="0.2.0")
-# CORS: when sending cookies (withCredentials), we must NOT use '*'.
-_default_origins = [
-    os.getenv("FRONTEND_URL") or "http://localhost:3000",
-]
+
+# CORS: strip any trailing slash on origins so browser Origin headers match cleanly.
+_default_frontend = (os.getenv("FRONTEND_URL") or "http://localhost:3000").strip().rstrip("/")
 _extra = os.getenv("ALLOWED_ORIGINS")  # comma-separated
 if _extra:
-    _default_origins = [o.strip() for o in _extra.split(",") if o.strip()]
+    _default_origins = sorted({o.strip().rstrip("/") for o in _extra.split(",") if o.strip()})
 else:
-    # Include both localhost and 127.0.0.1 by default for local dev
-    base = _default_origins[0]
-    candidates = {base, "http://localhost:3000", "http://127.0.0.1:3000"}
-    _default_origins = sorted(candidates)
+    _default_origins = sorted({_default_frontend, "http://localhost:3000", "http://127.0.0.1:3000"})
 
 app.add_middleware(
     CORSMiddleware,
@@ -75,15 +80,14 @@ class EmailBatchInput(BaseModel):
     emails: List[EmailInput]
 
 
-# In-memory session store for demo only. Replace with DB/Redis for production.
+class AuthExchangeInput(BaseModel):
+    code: str
+
+
+# Kept for backward import compatibility with main.py; OAuth tokens are NOT persisted to disk.
 SESSIONS: Dict[str, Dict[str, object]] = {}
-SESSION_JSON_PATH = os.getenv("SESSION_STORE_PATH")
-if SESSION_JSON_PATH:
-    SESSION_JSON_PATH = Path(SESSION_JSON_PATH)
-else:
-    SESSION_JSON_PATH = Path(__file__).resolve().parent / "session_store.json"
-SESSION_STORE = SessionStore(SESSION_JSON_PATH)  # type: ignore[arg-type]
 OAUTH_STATES: Dict[str, Dict[str, Optional[str]]] = {}
+
 
 def _get_env(name: str, required: bool = True) -> Optional[str]:
     val = os.getenv(name)
@@ -107,20 +111,24 @@ def _build_google_flow() -> Any:
             "redirect_uris": [redirect_uri],
         }
     }
-    # Use userinfo.* scopes to match what Google returns during token exchange
     scopes = [
         "openid",
         "https://www.googleapis.com/auth/userinfo.email",
         "https://www.googleapis.com/auth/userinfo.profile",
         "https://www.googleapis.com/auth/gmail.readonly",
     ]
-    flow = GoogleFlow.from_client_config(client_config, scopes=scopes, redirect_uri=redirect_uri)
-    return flow
+    return GoogleFlow.from_client_config(client_config, scopes=scopes, redirect_uri=redirect_uri)
 
+
+def _oauth_error_redirect(error_code: str = "oauth_failed") -> RedirectResponse:
+    frontend = (_get_env("FRONTEND_URL") or "http://localhost:3000").strip().rstrip("/")
+    target = f"{frontend}/dashboard?{urlencode({'auth_error': error_code})}"
+    return RedirectResponse(url=target, status_code=302)
 
 
 # Global classifier instance
 classifier = None
+
 
 def load_classifier():
     """Load the AI model classifier on startup."""
@@ -144,9 +152,9 @@ def load_classifier():
         ) from _EMAIL_CLASSIFIER_IMPORT_ERROR
     classifier = EmailClassifier(str(model_dir))
 
+
 @app.on_event("startup")
 async def startup() -> None:
-    # Set environment variables for memory optimization on Render
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
     os.environ["OMP_NUM_THREADS"] = "1"
     load_classifier()
@@ -177,17 +185,17 @@ async def predict(payload: EmailInput) -> List[str]:
     """Predict email categories using AI model - strict mode, no fallbacks."""
     if classifier is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
-    
+
     result = classifier.predict(payload.subject, payload.body, top_k=2)
     if not result.get("success"):
         raise HTTPException(status_code=500, detail=f"Model error: {result.get('error')}")
-    
+
     top2 = result.get("top_2_categories") or result.get("top_categories", [])
     labels = [str(x) for x in (top2 or [])]
-    
+
     if len(labels) < 2:
         raise HTTPException(status_code=500, detail="Model did not return two categories")
-    
+
     return labels[:2]
 
 
@@ -196,28 +204,27 @@ async def predict_batch(payload: EmailBatchInput) -> List[List[str]]:
     """Batch predict email categories using AI model - strict mode, no fallbacks."""
     if classifier is None:
         raise HTTPException(status_code=503, detail="Model not loaded")
-    
-    # Convert to list of dicts expected by classifier.predict_batch
+
     emails_dicts = [{"subject": e.subject, "body": e.body} for e in payload.emails]
     results = classifier.predict_batch(emails_dicts, top_k=2)
-    
+
     labels_list: List[List[str]] = []
     for i, r in enumerate(results):
         if not r.get("success"):
             raise HTTPException(
-                status_code=500, 
-                detail=f"Model error for email {i}: {r.get('error')}"
+                status_code=500,
+                detail=f"Model error for email {i}: {r.get('error')}",
             )
         top2 = r.get("top_2_categories") or r.get("top_categories", [])
         labels = [str(x) for x in (top2 or [])]
-        
+
         if len(labels) < 2:
             raise HTTPException(
-                status_code=500, 
-                detail=f"Model did not return two categories for email {i}"
+                status_code=500,
+                detail=f"Model did not return two categories for email {i}",
             )
         labels_list.append(labels[:2])
-    
+
     return labels_list
 
 
@@ -231,150 +238,168 @@ async def auth_login() -> Response:
             include_granted_scopes="true",
             prompt="consent",
         )
-        # Create a new session id and bind to state for CSRF protection
         session_id = secrets.token_urlsafe(32)
         OAUTH_STATES[state] = {
             "session_id": session_id,
             "code_verifier": getattr(flow, "code_verifier", None),
         }
-        # Redirect user to Google's consent page
         return RedirectResponse(url=auth_url, status_code=302)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception as exc:
+        logger.warning("OAuth login initialization failed: %s", exc.__class__.__name__)
+        raise HTTPException(status_code=500, detail="Failed to initialize OAuth login")
 
 
 @app.get("/auth/callback")
 async def auth_callback(request: Request) -> Response:
     try:
+        if request.query_params.get("error"):
+            return _oauth_error_redirect("oauth_failed")
+
         code = request.query_params.get("code")
         state = request.query_params.get("state")
         if not code or not state:
-            raise HTTPException(status_code=400, detail="Missing code/state")
-        saved = OAUTH_STATES.get(state)
+            return _oauth_error_redirect("oauth_failed")
+
+        saved = OAUTH_STATES.pop(state, None)
         if not saved:
-            raise HTTPException(status_code=400, detail="Invalid state")
-        session_id = saved["session_id"]
+            return _oauth_error_redirect("oauth_failed")
+
         flow = _build_google_flow()
         if saved.get("code_verifier"):
             flow.code_verifier = saved["code_verifier"]
         flow.fetch_token(code=code)
         creds = flow.credentials
 
-        # Fetch user info
+        if not getattr(creds, "token", None):
+            return _oauth_error_redirect("oauth_failed")
+
         userinfo_resp = requests.get(
             "https://openidconnect.googleapis.com/v1/userinfo",
             headers={"Authorization": f"Bearer {creds.token}"},
-            timeout=10,
+            timeout=8,
         )
-        userinfo = userinfo_resp.json() if userinfo_resp.ok else {}
+        if not userinfo_resp.ok:
+            return _oauth_error_redirect("oauth_failed")
 
-        # Save session
-        expiry: Optional[str] = None
-        try:
-            if getattr(creds, "expiry", None):
-                expiry = creds.expiry.isoformat()  # type: ignore[attr-defined]
-        except Exception:
-            expiry = None
+        userinfo = userinfo_resp.json()
+        raw_email = userinfo.get("email") if isinstance(userinfo, dict) else None
+        if (
+            not isinstance(raw_email, str)
+            or "@" not in raw_email.strip()
+            or userinfo.get("email_verified") is False
+        ):
+            return _oauth_error_redirect("oauth_failed")
 
-        SESSIONS[session_id] = {
-            "access_token": creds.token,
-            "refresh_token": getattr(creds, "refresh_token", None),
-            "expiry": expiry,
-            "scopes": creds.scopes,
-            "email": userinfo.get("email"),
-            "name": userinfo.get("name"),
-            "picture": userinfo.get("picture"),
-        }
-
-        # Persist session for dev (JSON) and clean the used state
-        OAUTH_STATES.pop(state, None)
-        SESSION_STORE.set(session_id, SESSIONS[session_id])
-
-        # Redirect to frontend with access_token and user email in URL (dev convenience)
-        # Note: For production, avoid passing tokens via URL; rely on HttpOnly cookies or server-side sessions instead.
-        frontend = _get_env("FRONTEND_URL")
-        access_token = creds.token
-        user_email = userinfo.get("email", "")
-        redirect_to = frontend.rstrip("/") + f"/dashboard?token={access_token}&email={user_email}&login=success"
-        resp = RedirectResponse(url=redirect_to, status_code=302)
-        # For dev, set HttpOnly=False so frontend can read the id, tighten for prod
-        secure_cookie = redirect_to.startswith("https://")
-        resp.set_cookie(
-            key="session_id",
-            value=session_id,
-            httponly=False,
-            samesite="lax",
-            secure=secure_cookie,
-            max_age=60 * 60 * 24 * 7,  # 7 days
+        user_email = normalize_user_email(raw_email)
+        auth_code = create_auth_exchange_code(
+            access_token=creds.token,
+            user={
+                "email": user_email,
+                "name": str(userinfo.get("name") or ""),
+                "picture": str(userinfo.get("picture") or ""),
+            },
         )
-        return resp
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+
+        frontend = (_get_env("FRONTEND_URL") or "").strip().rstrip("/")
+        redirect_to = f"{frontend}/dashboard?{urlencode({'auth_code': auth_code})}"
+        return RedirectResponse(url=redirect_to, status_code=302)
+    except Exception as exc:
+        logger.warning("OAuth callback failed: %s", exc.__class__.__name__)
+        return _oauth_error_redirect("oauth_failed")
+
+
+@app.post("/auth/exchange")
+async def auth_exchange(payload: AuthExchangeInput) -> JSONResponse:
+    """Exchange a short-lived one-time auth_code for the OAuth access token and profile."""
+    code = (payload.code or "").strip()
+    if not code:
+        raise HTTPException(status_code=400, detail="Authorization code is required")
+
+    entry = redeem_auth_exchange_code(code)
+    return JSONResponse(
+        content={
+            "access_token": entry["access_token"],
+            "token_type": "Bearer",
+            "user": entry["user"],
+        },
+        headers={
+            "Cache-Control": "no-store",
+            "Pragma": "no-cache",
+        },
+    )
 
 
 @app.get("/auth/status")
-async def auth_status(request: Request) -> dict:
-    session_id = request.cookies.get("session_id")
-    sess = SESSIONS.get(session_id or "") or (SESSION_STORE.get(session_id or "") if session_id else None)
-    if not sess:
-        return {"loggedIn": False, "logged_in": False}
+async def auth_status(current_user: AuthenticatedUser = Depends(get_current_user)) -> dict:
+    """Verify the Bearer token and return the authenticated user's profile."""
     return {
         "loggedIn": True,
-        "logged_in": True,  # alias for frontend compatibility
-        "email": sess.get("email"),
-        "name": sess.get("name"),
-        "picture": sess.get("picture"),
-        "expiry": sess.get("expiry"),
-        "scopes": sess.get("scopes"),
+        "logged_in": True,
+        "email": current_user.email,
+        "name": current_user.name,
+        "picture": current_user.picture,
     }
 
 
 @app.post("/auth/logout")
-async def auth_logout(request: Request) -> Response:
+async def auth_logout(
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+) -> Response:
+    """Evict the caller's Bearer token from cache and clear any legacy session cookie."""
+    if authorization:
+        try:
+            token = extract_bearer_token(authorization)
+            invalidate_cached_token(token)
+        except HTTPException:
+            pass
     session_id = request.cookies.get("session_id")
     if session_id:
         SESSIONS.pop(session_id, None)
-        SESSION_STORE.delete(session_id)
     resp = JSONResponse({"ok": True})
     resp.delete_cookie("session_id")
     return resp
 
 
+def _get_main_module() -> Any:
+    return (
+        sys.modules.get("main")
+        or sys.modules.get("backend.main")
+        or importlib.import_module("main")
+    )
+
+
 @app.post("/clear-user-data")
-async def clear_user_data(authorization: Annotated[str | None, Header()] = None) -> JSONResponse:
-    """Clear all processed emails and IDs - used when switching accounts."""
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Missing or invalid token")
-    
-    try:
-        # Import main module to clear in-memory cache
-        import main as main_module
-        
-        # Clear in-memory cache
-        main_module.PROCESSED_ITEMS.clear()
-        
-        # Clear backend JSON stores
-        DATA_DIR = Path(__file__).resolve().parent
-        ids_path = DATA_DIR / "processed_ids.json"
-        emails_path = DATA_DIR / "processed_emails.json"
-        
-        # Delete files if they exist
-        if ids_path.exists():
-            os.remove(ids_path)
-        if emails_path.exists():
-            os.remove(emails_path)
-        
-        # Reinitialize empty stores in main module
-        from processed_store import ProcessedStore
-        from processed_emails_store import ProcessedEmailsStore
-        main_module.STORE = ProcessedStore(ids_path)
-        main_module.EMAILS_STORE = ProcessedEmailsStore(emails_path)
-        
-        return JSONResponse({"success": True, "message": "User data cleared"})
-    except Exception as e:
-        return JSONResponse({"success": False, "error": str(e)}, status_code=500)
+async def clear_user_data(
+    current_user: AuthenticatedUser = Depends(get_current_user),
+) -> JSONResponse:
+    """Clear only the authenticated user's stored emails, processed IDs, and cached token."""
+    user_email = current_user.email
+    main_module = _get_main_module()
+
+    cleared_emails = 0
+    cleared_ids = 0
+
+    with main_module.PROCESSED_ITEMS_LOCK:
+        main_module.PROCESSED_ITEMS_BY_USER.pop(user_email, None)
+
+    if getattr(main_module, "EMAILS_STORE", None) is not None:
+        cleared_emails = main_module.EMAILS_STORE.clear_user(user_email)
+    if getattr(main_module, "STORE", None) is not None:
+        cleared_ids = main_module.STORE.clear_user(user_email)
+
+    invalidate_cached_token(current_user.access_token)
+
+    return JSONResponse(
+        {
+            "status": "success",
+            "success": True,
+            "message": "User data cleared",
+            "email": user_email,
+            "cleared_emails": cleared_emails,
+            "cleared_ids": cleared_ids,
+        }
+    )
 
 
 if __name__ == "__main__":

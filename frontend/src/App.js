@@ -3,7 +3,7 @@ import { BrowserRouter, Routes, Route, NavLink } from 'react-router-dom';
 import { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
 import { HiHome, HiViewGrid, HiCalendar, HiUserGroup, HiLogout, HiChevronDown, HiMenu, HiX } from 'react-icons/hi';
-import { getAuthStatus, logout, clearUserData } from './services/api';
+import { getAuthStatus, logout, clearUserData, AUTH_UPDATED_EVENT } from './services/api';
 import classifierRunner from './utils/classifierRunner';
 import LandingPage from './pages/LandingPage';
 import Login from './pages/Login';
@@ -67,6 +67,23 @@ export default function App() {
       }
     };
     check();
+
+    const handleAuthUpdated = () => {
+      const token = localStorage.getItem('gmailToken');
+      const email = localStorage.getItem('userEmail') || localStorage.getItem('currentUserEmail');
+      const name = localStorage.getItem('userName') || '';
+      const picture = localStorage.getItem('userPicture') || '';
+      if (token && email) {
+        setLoggedIn(true);
+        setUser({ email, name, picture });
+      } else {
+        setLoggedIn(false);
+        setUser(null);
+      }
+      setAuthChecking(false);
+    };
+    window.addEventListener(AUTH_UPDATED_EVENT, handleAuthUpdated);
+    return () => window.removeEventListener(AUTH_UPDATED_EVENT, handleAuthUpdated);
   }, []);
 
   // Subscribe to global classifier state to disable Logout while running

@@ -2,6 +2,7 @@ import { motion } from 'framer-motion';
 import { useNavigate } from 'react-router-dom';
 import { useEffect, useState } from 'react';
 import { HiMail, HiUser, HiClock, HiRefresh } from 'react-icons/hi';
+import { clearStoredAuth } from '../services/api';
 
 export default function EmailCard(props) {
   const navigate = useNavigate();
@@ -76,7 +77,12 @@ export default function EmailCard(props) {
           'Authorization': `Bearer ${token}`,
         },
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (res.status === 401) {
+          clearStoredAuth();
+        }
+        return;
+      }
       const item = await res.json();
       // Merge into localStorage map if present
       try {

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { HiMail, HiInboxIn, HiTrendingUp, HiChevronDown, HiChevronUp } from 'react-icons/hi';
 import GoogleLoginButton from '../components/GoogleLoginButton';
-import { getAuthStatus, fetchAndClassify, getAllProcessedEmails as getAllGmailProcessed } from '../services/api';
+import { getAuthStatus, fetchAndClassify, exchangeAuthCode, clearStoredAuth, AUTH_UPDATED_EVENT } from '../services/api';
 import EmailCard from '../components/EmailCard';
 
 // Helper: get today's local date as YYYY-MM-DD
@@ -66,7 +66,6 @@ export default function Home(){
   const [loggedIn, setLoggedIn] = useState(false);
   const [userInfo, setUserInfo] = useState(readInitialUserInfo()); // Initialize from cache to prevent re-processing flicker
   const [gmailBusy, setGmailBusy] = useState(false);
-  const [urlProcessed, setUrlProcessed] = useState(false);
   const [expandedCategories, setExpandedCategories] = useState({});
 
   // Helper: read query param for login flow
@@ -112,36 +111,47 @@ export default function Home(){
   };
 
   useEffect(() => {
-    // 1) Process OAuth callback params if present on Home (defensive; backend usually redirects to /dashboard)
-    try {
-      const url = new URL(window.location.href);
-      const p = url.searchParams;
-      const token = p.get('token');
-      const email = p.get('email');
-      const name = p.get('name');
-      const picture = p.get('picture');
-      const login = p.get('login');
-      if (token && email) {
-        // Account switch handling: if different email, clear cached app data
-        const prev = localStorage.getItem('userEmail') || localStorage.getItem('currentUserEmail');
-        if (prev && prev !== email) {
-          try { localStorage.removeItem('appCache'); } catch {}
+    let cancelled = false;
+
+    const handleUrlAuthCode = async () => {
+      try {
+        const url = new URL(window.location.href);
+        const p = url.searchParams;
+        const authCode = p.get('auth_code');
+        const authError = p.get('auth_error');
+        if (authError) {
+          window.history.replaceState({}, document.title, window.location.pathname);
+          if (!cancelled) {
+            setError('Google sign-in failed or was cancelled. Please try signing in again.');
+          }
+          return false;
         }
-        try {
-          localStorage.setItem('gmailToken', token);
-          localStorage.setItem('userEmail', email);
-          if (name) localStorage.setItem('userName', name);
-          if (picture) localStorage.setItem('userPicture', picture);
-          // Keep backward-compat key
-          localStorage.setItem('currentUserEmail', email);
-        } catch {}
-        // Clean URL after processing
-        url.search = '';
-        window.history.replaceState({}, document.title, url.toString());
-        setUrlProcessed(true);
-        // If login=success, we could redirect to dashboard, but keep user on Home as requested
-      }
-    } catch {}
+        if (authCode) {
+          try {
+            const session = await exchangeAuthCode(authCode);
+            window.history.replaceState({}, document.title, window.location.pathname);
+            if (!cancelled && session?.user) {
+              setLoggedIn(true);
+              setUserInfo(session.user);
+              if (session.accountSwitched) {
+                setItems([]);
+              }
+            }
+            return true;
+          } catch {
+            window.history.replaceState({}, document.title, window.location.pathname);
+            clearStoredAuth();
+            if (!cancelled) {
+              setLoggedIn(false);
+              setUserInfo(null);
+              setError('Sign-in code expired or invalid. Please sign in with Google again.');
+            }
+            return false;
+          }
+        }
+      } catch {}
+      return false;
+    };
 
     // Load cached emails from Dashboard's appCache and filter for today only
     const loadTodayEmails = () => {
@@ -281,8 +291,28 @@ export default function Home(){
       }
     };
 
-    loadTodayEmails();
-    checkAuth();
+    (async () => {
+      await handleUrlAuthCode();
+      if (!cancelled) {
+        loadTodayEmails();
+        await checkAuth();
+      }
+    })();
+
+    const syncAuth = () => {
+      const token = localStorage.getItem('gmailToken');
+      const email = localStorage.getItem('userEmail') || localStorage.getItem('currentUserEmail') || '';
+      if (!token || !email) {
+        setLoggedIn(false);
+        setUserInfo(null);
+      }
+    };
+    window.addEventListener(AUTH_UPDATED_EVENT, syncAuth);
+
+    return () => {
+      cancelled = true;
+      window.removeEventListener(AUTH_UPDATED_EVENT, syncAuth);
+    };
   }, [loginSuccess]);
 
   // Fetch new Gmail emails and refresh today's list
@@ -353,6 +383,10 @@ export default function Home(){
     } catch (e) {
       const errMsg = e?.message || 'Failed to fetch Gmail emails';
       setError(errMsg);
+      if (errMsg.toLowerCase().includes('unauthorized')) {
+        setLoggedIn(false);
+        setUserInfo(null);
+      }
       console.error('Fetch Gmail error:', e);
     } finally {
       setGmailBusy(false);

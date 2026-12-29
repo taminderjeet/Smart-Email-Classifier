@@ -1,193 +1,169 @@
-"""
-Processed store for tracking Gmail message IDs already classified and persisting
-classified email objects.
+"""User-scoped JSON store for tracking processed Gmail message IDs.
 
-Usage:
-    store = ProcessedStore()  # defaults to 'processed_ids.json' and 'processed_emails.json' in CWD
-    if not store.has(mid):
-        store.add_processed(mid)
-    store.save_classified(email_obj)
-    emails = store.get_all_classified()
-
-Notes:
-    - JSON-backed for simplicity in development.
-    - Atomic writes (temp file + os.replace) to minimize corruption risk.
-    - For production, consider a DB/Redis. See `backup` stub for future SQLite export.
+On-disk schema (v2):
+{
+  "schema_version": 2,
+  "users": {
+    "user_a@gmail.com": ["msg_id_1", "msg_id_2"],
+    "user_b@gmail.com": ["msg_id_3"]
+  }
+}
 """
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Iterable, List, Set, Dict, Any
+from typing import Any, Dict, Iterable, List, Set
+
+logger = logging.getLogger(__name__)
+
+
+def _normalize_email(user_email: str) -> str:
+    normalized = (user_email or "").strip().lower()
+    if not normalized or "@" not in normalized:
+        raise ValueError("Valid user_email is required for store access")
+    return normalized
 
 
 class ProcessedStore:
-    """JSON-backed store that persists:
+    """Thread-safe, user-scoped JSON store for processed Gmail message IDs."""
 
-    1) processed_ids.json — unique Gmail message IDs already classified
-       Shape: {"processed": ["id1", "id2", ...]}
-    2) processed_emails.json — list of classified email objects
-       Shape: [ { id, subject, body, sender, date, categories, processed_at, ... }, ... ]
-    """
+    SCHEMA_VERSION = 2
 
-    def __init__(
-        self,
-        ids_path: str | os.PathLike[str] = "processed_ids.json",
-        emails_path: str | os.PathLike[str] = "processed_emails.json",
-        *,
-        debug: bool = False,
-    ) -> None:
-        # IDs store
+    def __init__(self, ids_path: str | os.PathLike[str] = "processed_ids.json") -> None:
         self.path = Path(ids_path).resolve()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.path.exists():
-            self._atomic_write({"processed": []})
-
-        # Emails store
-        self.emails_path = Path(emails_path).resolve()
-        self._emails_lock = threading.Lock()
-        self.emails_path.parent.mkdir(parents=True, exist_ok=True)
-        if not self.emails_path.exists():
-            self._atomic_write_emails([])
-
-        if debug:
-            try:
-                ids_count = len(self._read_ids())
-            except Exception:
-                ids_count = 0
-            try:
-                emails_count = len(self._read_emails_list())
-            except Exception:
-                emails_count = 0
-            print(f"ProcessedStore startup: {ids_count} ids, {emails_count} emails cached at {self.path.name}, {self.emails_path.name}")
+        with self._lock:
+            if not self.path.exists():
+                self._atomic_write(self._empty_store())
+            else:
+                # Validate existing file on startup without crashing or leaking legacy IDs
+                self._read_store()
 
     # --------------- Public API ---------------
-    def has(self, message_id: str) -> bool:
-        ids = self._read_ids()
-        return message_id in ids
-
-    def add(self, message_id: str) -> None:
+    def has_id(self, user_email: str, message_id: str) -> bool:
+        email = _normalize_email(user_email)
+        mid = str(message_id or "").strip()
+        if not mid:
+            return False
         with self._lock:
-            ids = self._read_ids()
-            if message_id not in ids:
-                ids.add(message_id)
-                self._write_ids(ids)
+            return mid in self._get_user_ids_set(email)
 
-    # Alias as requested API
-    def add_processed(self, message_id: str) -> None:
-        self.add(message_id)
+    def has(self, user_email: str, message_id: str) -> bool:
+        return self.has_id(user_email, message_id)
 
-    def add_many(self, list_ids: Iterable[str]) -> None:
-        with self._lock:
-            ids = self._read_ids()
-            ids.update(str(x) for x in list_ids if x)
-            self._write_ids(ids)
-
-    def get_all(self) -> List[str]:
-        return sorted(self._read_ids())
-
-    # -------- Classified emails API --------
-    def save_classified(self, email_obj: Dict[str, Any]) -> None:
-        """Append or upsert a classified email object (id required).
-
-        The on-disk format is a JSON list. If an existing list contains an
-        object with the same id, it is replaced; otherwise the object is appended.
-        """
-        mid = str((email_obj or {}).get("id") or "").strip()
+    def add(self, user_email: str, message_id: str) -> None:
+        email = _normalize_email(user_email)
+        mid = str(message_id or "").strip()
         if not mid:
             return
-        with self._emails_lock:
-            emails = self._read_emails_list()
-            replaced = False
-            for i, it in enumerate(emails):
-                if str((it or {}).get("id") or "").strip() == mid:
-                    emails[i] = email_obj
-                    replaced = True
-                    break
-            if not replaced:
-                emails.append(email_obj)
-            self._atomic_write_emails(emails)
+        with self._lock:
+            store = self._read_store()
+            users = store["users"]
+            user_ids = set(str(x) for x in users.get(email, []) if x)
+            if mid not in user_ids:
+                user_ids.add(mid)
+                users[email] = sorted(user_ids)
+                self._atomic_write(store)
 
-    def get_all_classified(self) -> List[Dict[str, Any]]:
-        return self._read_emails_list()
+    def add_processed(self, user_email: str, message_id: str) -> None:
+        self.add(user_email, message_id)
+
+    def add_ids(self, user_email: str, list_ids: Iterable[str]) -> None:
+        email = _normalize_email(user_email)
+        with self._lock:
+            store = self._read_store()
+            users = store["users"]
+            user_ids = set(str(x) for x in users.get(email, []) if x)
+            before = len(user_ids)
+            user_ids.update(str(x).strip() for x in list_ids if x and str(x).strip())
+            if len(user_ids) != before or email not in users:
+                users[email] = sorted(user_ids)
+                self._atomic_write(store)
+
+    def add_many(self, user_email: str, list_ids: Iterable[str]) -> None:
+        self.add_ids(user_email, list_ids)
+
+    def get_all(self, user_email: str) -> List[str]:
+        email = _normalize_email(user_email)
+        with self._lock:
+            return sorted(self._get_user_ids_set(email))
+
+    def clear_user(self, user_email: str) -> int:
+        """Delete all processed IDs for the given user and persist immediately."""
+        email = _normalize_email(user_email)
+        with self._lock:
+            store = self._read_store()
+            users = store["users"]
+            existing = users.pop(email, [])
+            self._atomic_write(store)
+            return len(existing) if isinstance(existing, list) else 0
 
     # --------------- Internals ---------------
-    def _read_ids(self) -> Set[str]:
-        try:
-            data = self._read_json()
-            items = data.get("processed", []) if isinstance(data, dict) else []
-            return set(str(x) for x in items if x)
-        except Exception:
-            # Fall back to empty set on any error
+    @classmethod
+    def _empty_store(cls) -> Dict[str, Any]:
+        return {"schema_version": cls.SCHEMA_VERSION, "users": {}}
+
+    def _get_user_ids_set(self, normalized_email: str) -> Set[str]:
+        store = self._read_store()
+        raw = store["users"].get(normalized_email, [])
+        if not isinstance(raw, list):
             return set()
+        return {str(x) for x in raw if x}
 
-    def _write_ids(self, ids: Set[str]) -> None:
-        data = {"processed": sorted(ids)}
-        self._atomic_write(data)
-
-    def _read_json(self) -> dict:
-        with self.path.open("r", encoding="utf-8") as f:
-            return json.load(f)
-
-    def _atomic_write(self, data: dict) -> None:
-        """Atomic write using a temp file followed by os.replace.
-
-        This approach works on Windows and POSIX.
-        """
-        tmp_dir = str(self.path.parent)
-        # NamedTemporaryFile with delete=False for Windows replace
-        with NamedTemporaryFile("w", encoding="utf-8", delete=False, dir=tmp_dir, prefix=self.path.stem + ".", suffix=".tmp") as tf:
-            tmp_name = tf.name
-            json.dump(data, tf, ensure_ascii=False, indent=2)
-            tf.flush()
-            os.fsync(tf.fileno())
-        os.replace(tmp_name, self.path)
-
-    # Emails helpers
-    def _read_emails_list(self) -> List[Dict[str, Any]]:
+    def _read_store(self) -> Dict[str, Any]:
+        if not self.path.exists():
+            return self._empty_store()
         try:
-            with self.emails_path.open("r", encoding="utf-8") as f:
+            with self.path.open("r", encoding="utf-8") as f:
                 data = json.load(f)
-        except FileNotFoundError:
-            return []
-        except Exception:
-            # If corrupted, be conservative
-            return []
-        # Support both list (preferred) and legacy dict shape {"emails": {...}}
-        if isinstance(data, list):
-            return [x for x in data if isinstance(x, dict)]
-        if isinstance(data, dict):
-            emails_dict = data.get("emails")
-            if isinstance(emails_dict, dict):
-                return list(emails_dict.values())
-        return []
+        except Exception as exc:
+            logger.warning("Failed to read %s (%s); initializing clean user-scoped store", self.path.name, exc.__class__.__name__)
+            return self._empty_store()
 
-    def _atomic_write_emails(self, items: List[Dict[str, Any]]) -> None:
-        tmp_dir = str(self.emails_path.parent)
-        with NamedTemporaryFile("w", encoding="utf-8", delete=False, dir=tmp_dir, prefix=self.emails_path.stem + ".", suffix=".tmp") as tf:
-            tmp_name = tf.name
-            json.dump(items, tf, ensure_ascii=False, indent=2)
-            tf.flush()
-            os.fsync(tf.fileno())
-        os.replace(tmp_name, self.emails_path)
+        if (
+            not isinstance(data, dict)
+            or data.get("schema_version") != self.SCHEMA_VERSION
+            or not isinstance(data.get("users"), dict)
+        ):
+            logger.warning("Detected legacy unscoped store format; initializing clean user-scoped store")
+            return self._empty_store()
 
+        clean_users: Dict[str, List[str]] = {}
+        for k, v in data["users"].items():
+            if isinstance(k, str) and "@" in k and isinstance(v, list):
+                norm_k = k.strip().lower()
+                existing = set(clean_users.get(norm_k, []))
+                existing.update(str(item) for item in v if item)
+                clean_users[norm_k] = sorted(existing)
+        return {"schema_version": self.SCHEMA_VERSION, "users": clean_users}
 
-def backup(json_path: str | os.PathLike[str], sqlite_path: str | os.PathLike[str]) -> None:
-    """Backup processed IDs to SQLite (stub).
-
-    This is a placeholder for a future implementation that writes the IDs
-    from the JSON store into a SQLite database for durability and queries.
-    """
-    # Example future shape:
-    # import sqlite3
-    # conn = sqlite3.connect(sqlite_path)
-    # cur = conn.cursor()
-    # cur.execute("CREATE TABLE IF NOT EXISTS processed (id TEXT PRIMARY KEY)")
-    # ...
-    # conn.commit()
-    # conn.close()
-    pass
+    def _atomic_write(self, data: Dict[str, Any]) -> None:
+        tmp_dir = str(self.path.parent)
+        tmp_name: str | None = None
+        try:
+            with NamedTemporaryFile(
+                "w",
+                encoding="utf-8",
+                delete=False,
+                dir=tmp_dir,
+                prefix=self.path.stem + ".",
+                suffix=".tmp",
+            ) as tf:
+                tmp_name = tf.name
+                json.dump(data, tf, ensure_ascii=False, indent=2)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.replace(tmp_name, self.path)
+            tmp_name = None
+        finally:
+            if tmp_name and os.path.exists(tmp_name):
+                try:
+                    os.remove(tmp_name)
+                except OSError:
+                    pass
